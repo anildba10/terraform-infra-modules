@@ -1,0 +1,91 @@
+name: Dev IaC DevSecOps Pipeline
+
+# Trigger only on commits pushed to any dev branch:
+# dev, dev_old, dev-feature, dev/hotfix, ...
+on:
+  push:
+    branches:
+      - 'dev'
+      - 'dev*'
+      - 'dev/**'
+    paths:
+      - 'demo/**'
+      - '.github/workflows/demo.yml'
+      - '.github/workflows/dev_iac_pipeline.yml'
+
+# Least-privilege token for the workflow
+permissions:
+  contents: read
+
+# Serialize runs so two dev branches never apply/destroy at the same time
+concurrency:
+  group: devsecops-iac
+  cancel-in-progress: false
+
+# AWS credentials are read from GitHub repository secrets and exposed as env vars
+env:
+  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+
+jobs:
+  terraform-devsecops:
+    name: Terraform + Checkov on Ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: bash
+        # Terraform root used by the activity
+        working-directory: demo
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install git
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git
+          git --version
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Install Checkov
+        run: |
+          python3 -m pip install --upgrade pip
+          pipx install checkov
+
+      - name: Terraform Init
+        id: init
+        run: terraform init -input=false
+
+      - name: Terraform Plan
+        id: plan
+        run: terraform plan -input=false -out=/tmp/tfplan
+
+      # Checkov findings are reported but never fail the pipeline (--soft-fail)
+      - name: Run Checkov Scan (non-blocking)
+        continue-on-error: true
+        run: |
+          checkov -d . --skip-path .terraform --soft-fail --compact
+
+      - name: Terraform Apply
+        id: apply
+        run: terraform apply -input=false -auto-approve /tmp/tfplan
+
+      - name: Wait 10 seconds
+        run: sleep 10
+
+      # Always clean up (even if apply/checkov failed) to avoid leaving AWS resources behind
+      - name: Terraform Destroy
+        if: ${{ always() && steps.init.outcome == 'success' }}
+        run: terraform destroy -input=false -auto-approve
