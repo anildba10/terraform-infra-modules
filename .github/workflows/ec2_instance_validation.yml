@@ -1,0 +1,143 @@
+name: Validate EC2 Instance Module
+
+# Run manually or automatically when the EC2 instances module changes on a
+# dev branch. The workflow creates a temporary EC2 instance, waits, and always
+# destroys it to validate that the module works end to end.
+on:
+  workflow_dispatch:
+    inputs:
+      wait_minutes:
+        description: "Minutes to wait after EC2 creation before destroying resources"
+        required: false
+        default: "5"
+        type: string
+      instance_type:
+        description: "EC2 instance type"
+        required: false
+        default: "t2.micro"
+        type: string
+      ami_id:
+        description: "AMI ID for the EC2 instance"
+        required: false
+        default: "ami-07a00cf47dbbc844c"
+        type: string
+      key_name:
+        description: "Existing EC2 key pair name in the target AWS account"
+        required: false
+        default: "wezva2026"
+        type: string
+  push:
+    branches:
+      - 'dev'
+      - 'dev*'
+      - 'dev/**'
+    paths:
+      - 'instances/**'
+      - '.github/workflows/ec2_instance_validation.yml'
+
+# Least-privilege token; AWS access uses repository secrets instead.
+permissions:
+  contents: read
+
+# Keep validation runs serialized so test EC2 instances are not launched
+# concurrently and the remote state lock does not block another run.
+concurrency:
+  group: ec2-instance-validation
+  cancel-in-progress: false
+
+env:
+  # Region used by both the AWS CLI/provider and the Terraform backend.
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+
+  # Terraform automation settings: no prompts and machine-readable output.
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+
+  # Inputs passed to the instances module. Values fall back to module defaults
+  # when the workflow is triggered by a push instead of workflow_dispatch.
+  TF_VAR_amiid: ${{ inputs.ami_id || 'ami-07a00cf47dbbc844c' }}
+  TF_VAR_type: ${{ inputs.instance_type || 't2.micro' }}
+  TF_VAR_pemfile: ${{ inputs.key_name || 'wezva2026' }}
+  TF_VAR_volsize: 8
+  TF_VAR_servername: ec2-validation-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # Use a dedicated CI state key so validation runs never overwrite or destroy
+  # resources tracked under the real dev state key in instances/backend.tf.
+  TF_VALIDATION_STATE_KEY: ${{ vars.TF_VALIDATION_STATE_KEY || 'product-name/envs/dev/ec2/validation.tfstate' }}
+
+jobs:
+  validate-ec2-module:
+    name: Create, wait, and destroy EC2 instance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Load AWS credentials from GitHub repository secrets and export them
+      # for Terraform and the AWS provider.
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Terraform 1.10+ is required for S3-native locking (use_lockfile).
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~> 1.10.0"
+          terraform_wrapper: false
+
+      # Initialize the S3 backend and download the AWS provider.
+      # The backend key is overridden so this validation run uses isolated state.
+      - name: Terraform Init
+        id: init
+        working-directory: instances
+        run: |
+          terraform init \
+            -input=false \
+            -no-color \
+            -backend-config="key=${TF_VALIDATION_STATE_KEY}"
+
+      # Check Terraform syntax and module configuration before planning.
+      - name: Terraform Validate
+        working-directory: instances
+        run: terraform validate -no-color
+
+      # Preview the EC2 resources that will be created.
+      - name: Terraform Plan
+        working-directory: instances
+        run: terraform plan -input=false -no-color -out=tfplan
+
+      # Create the EC2 instance and supporting resources.
+      - name: Terraform Apply
+        id: apply
+        working-directory: instances
+        run: terraform apply -input=false -no-color -auto-approve tfplan
+
+      # Keep the instance running for 5 minutes by default so its creation can
+      # be observed before cleanup.
+      - name: Wait before destroying resources
+        env:
+          WAIT_MINUTES: ${{ inputs.wait_minutes || '5' }}
+        shell: bash
+        run: |
+          case "${WAIT_MINUTES}" in
+            ''|*[!0-9]*)
+              echo "::error::wait_minutes must be a non-negative integer, got '${WAIT_MINUTES}'"
+              exit 1
+              ;;
+          esac
+          echo "EC2 instance created. Waiting ${WAIT_MINUTES} minute(s) before destroy..."
+          sleep $((WAIT_MINUTES * 60))
+
+      # Always clean up, including when validation, apply, or wait fails, so no
+      # AWS resources are left behind and charges do not continue.
+      - name: Terraform Destroy
+        if: ${{ always() && steps.init.outcome == 'success' }}
+        working-directory: instances
+        run: terraform destroy -input=false -no-color -auto-approve
