@@ -7,7 +7,7 @@ variable "type" {
 }
 
 variable "pemfile" { 
-  default = "wezva2026"
+  default = "mysouth-apkey"
 }
 
 variable "volsize" {

@@ -24,7 +24,7 @@ on:
       key_name:
         description: "Existing EC2 key pair name in the target AWS account"
         required: false
-        default: "wezva2026"
+        default: "mysouth-apkey"
         type: string
   push:
     branches:
@@ -58,7 +58,7 @@ env:
   # when the workflow is triggered by a push instead of workflow_dispatch.
   TF_VAR_amiid: ${{ inputs.ami_id || 'ami-07a00cf47dbbc844c' }}
   TF_VAR_type: ${{ inputs.instance_type || 't2.micro' }}
-  TF_VAR_pemfile: ${{ inputs.key_name || 'wezva2026' }}
+  TF_VAR_pemfile: ${{ inputs.key_name || vars.EC2_KEY_NAME || 'mysouth-apkey' }}
   TF_VAR_volsize: 8
   TF_VAR_servername: ec2-validation-${{ github.run_id }}-${{ github.run_attempt }}
 
