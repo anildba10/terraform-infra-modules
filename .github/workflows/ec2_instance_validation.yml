@@ -123,7 +123,7 @@ jobs:
       # be observed before cleanup.
       - name: Wait before destroying resources
         env:
-          WAIT_MINUTES: ${{ inputs.wait_minutes || '5' }}
+          WAIT_MINUTES: ${{ inputs.wait_minutes || '2' }}
         shell: bash
         run: |
           case "${WAIT_MINUTES}" in
